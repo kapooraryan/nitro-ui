@@ -64,8 +64,8 @@ later requests to the same domain send them. Android's Cronet transport keeps no
 cookies. Pass `credentials: 'omit'` to global `fetch`, or `handleCookies: false`
 to `Networking.fetch`, to stop the default behaviour.
 
-Redirects are followed across origins. A caller-supplied `Authorization` header stays on the original
-origin and is removed once the request leaves it. A 303 after a POST sends a GET
+Redirects are followed across origins. Caller-supplied `Authorization` and `Cookie` headers stay on the original
+origin and are removed once the request leaves it. A 303 after a POST sends a GET
 without the body. A 307 or 308 preserves the method and body.
 
 Pass an `AbortSignal` to global `fetch` to cancel the native request. Several requests can share one signal. Aborting after headers arrive also cancels a pending body read.

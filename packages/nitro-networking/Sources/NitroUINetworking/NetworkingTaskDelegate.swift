@@ -33,6 +33,7 @@ class NetworkingTaskDelegate: NSObject, URLSessionTaskDelegate {
       }
       if crossedOrigin {
         redirectRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+        redirectRequest.setValue(nil, forHTTPHeaderField: "Cookie")
       } else {
         // URLSession can remove Authorization even on same-origin redirects.
         for (name, value) in headers {
