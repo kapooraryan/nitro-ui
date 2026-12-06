@@ -24,6 +24,7 @@ class NetworkingTaskDelegate: NSObject, URLSessionTaskDelegate {
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
     var redirectRequest = request
+    redirectRequest.httpShouldHandleCookies = originalRequest.httpShouldHandleCookies
     if let headers = originalRequest.allHTTPHeaderFields, !headers.isEmpty {
       if !crossedOrigin {
         let source = Origin(url: response.url)

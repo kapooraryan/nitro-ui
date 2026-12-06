@@ -59,6 +59,11 @@ On Apple platforms, URLSession combines repeated `Set-Cookie` fields. The
 runtime preserves commas in expiration dates and quoted values. An unquoted
 `, name=value` inside a cookie attribute is indistinguishable from a new cookie.
 
+On Apple platforms, responses store cookies in `HTTPCookieStorage.shared`, and
+later requests to the same domain send them. Android's Cronet transport keeps no
+cookies. Pass `credentials: 'omit'` to global `fetch`, or `handleCookies: false`
+to `Networking.fetch`, to stop the default behaviour.
+
 Redirects are followed across origins. A caller-supplied `Authorization` header stays on the original
 origin and is removed once the request leaves it. A 303 after a POST sends a GET
 without the body. A 307 or 308 preserves the method and body.

@@ -30,6 +30,15 @@ const response = await fetch(url, {
 })
 ```
 
+On iOS, `fetch` stores cookies from responses in the app's shared cookie storage and sends them on later requests to the same domain. Android keeps no cookies. If the app manages a session cookie itself, pass `credentials: 'omit'` so iOS neither sends stored cookies nor stores new ones.
+
+```ts
+const response = await fetch(url, {
+  headers: { Cookie: `session=${sessionToken}` },
+  credentials: 'omit',
+})
+```
+
 ## Listen to a WebSocket
 
 Use the `WebSocket` export from `nitro-networking`. Add the package as a direct app dependency at the same version as your renderer.
