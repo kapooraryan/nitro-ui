@@ -24,16 +24,12 @@ const translationPropSetter = groupPropSetter<View, CommonStyleProps>(
 );
 
 const scalePropSetter = groupPropSetter<View, CommonStyleProps>(
-  ["scale", "scaleX", "scaleY", "scaleZ"],
+  ["scale", "scaleX", "scaleY"],
   (view, props) => {
     const scale = props.scale ?? 1;
     const scaleX = props.scaleX ?? scale;
     const scaleY = props.scaleY ?? scale;
-    let scaleZ: number;
-    if (props.scaleZ !== undefined) scaleZ = props.scaleZ;
-    else if (props.scaleX !== undefined || props.scaleY !== undefined) scaleZ = 1;
-    else scaleZ = scale;
-    view.setScale(scaleX, scaleY, scaleZ);
+    view.setScale(scaleX, scaleY, 1);
   },
 );
 
@@ -86,7 +82,6 @@ const sharedStylePropSetters = new StrictMap([
   ["scale", scalePropSetter],
   ["scaleX", scalePropSetter],
   ["scaleY", scalePropSetter],
-  ["scaleZ", scalePropSetter],
   [
     "rotate",
     (view, props) => {
