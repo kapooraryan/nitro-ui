@@ -75,7 +75,7 @@ def main():
     parser.add_argument("--staged-fixture", type=Path, help="Trusted fixture for prebuilt APKs, with a commit SHA per arm")
     parser.add_argument("--pairs", type=int, default=DEFAULT_MAX_PAIRS, help="Maximum number of measured pairs")
     parser.add_argument("--target-pp", type=float, default=5.0, help="Precision target in percentage points")
-    parser.add_argument("--suite", action="store_true", help="Measure mount, updates, text input and scroll at a fixed pair count")
+    parser.add_argument("--suite", action="store_true", help="Measure mount, updates, text input, scroll and photos at a fixed pair count")
     parser.add_argument("--thread-counters", action="store_true", help="Open PerformanceAnalytics thread windows in each workload")
     parser.add_argument("--fixed", action="store_true", help="Complete every pair for calibration")
     parser.add_argument("--candidate-read-passes", type=int, default=128, help="128 for ordinary PR comparisons")
@@ -124,6 +124,8 @@ def run_experiment(arms, apks, *, serial, session, device, directory, first, max
         "precisionPlan": plan.as_dict() if plan else None, "precisionLooks": [],
         "arms": arms,
     }
+    if suite:
+        metadata["paintBenchmarks"] = True
     write_json(directory / "session.json", metadata)
 
     device_abi = metadata["properties"]["ro.product.cpu.abi"]
@@ -176,6 +178,11 @@ def run_experiment(arms, apks, *, serial, session, device, directory, first, max
                     raise ValueError(f"{name} ran a different workload from the planned one")
                 if suite and result.get("suiteSha256") != arms[variant]["suiteSha256"]:
                     raise ValueError(f"{name} ran a different benchmark suite")
+                if suite:
+                    scheme = result["startupColorScheme"]
+                    previous_scheme = metadata.setdefault("startupColorScheme", scheme)
+                    if scheme != previous_scheme:
+                        raise ValueError(f"{name} started in {scheme} mode, expected {previous_scheme}")
                 if pair:
                     row = {
                         "session": session, "pair": pair, "position": position, "variant": variant,

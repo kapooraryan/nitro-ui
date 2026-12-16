@@ -12,17 +12,44 @@ sys.path.insert(0, str(performance_dir))
 from precision import compare_margin, metric_interval, ordered_pairs, read_sessions
 
 
-SCENARIOS = ("mount", "update", "textInput", "scroll")
+SCENARIOS = ("mount", "update", "imageCacheRebind", "textInput", "scroll", "images")
 TIMINGS = tuple(scenario + "ElapsedMs" for scenario in SCENARIOS)
 JANK = "scrollJankPct"
-CPU_CASES = ("mmkv", "mount", "update", "textInput")
+CPU_CASES = ("mmkv", "mount", "update", "textInput", "selfSizingInput", "androidViewLayout", "imageCacheRebind", "listEquivalentUpdate",
+             "scrollViewTextMount", "scrollViewContentUpdate", "memoizedRerender")
 COUNTERS = tuple(case + suffix for case in CPU_CASES for suffix in ("Cycles", "Instructions"))
-PRIMARY = (*TIMINGS, JANK, *COUNTERS)
+# Photos decode on worker threads and reach the GPU on others, so their CPU work is the whole process's CPU time.
+IMAGE_CPU = "imagesProcessCpuMs"
+PRIMARY = (*TIMINGS, JANK, *COUNTERS, IMAGE_CPU)
+PAINT = ("startupFcpMs", "startupLcpMs", "themeFirstDrawMs", "themeReadyMs")
 MARGIN = 5
+# A green check also needs an upper bound within the margin, but only where 64 pairs can give one. For unchanged code
+# the interval of these metrics reaches more than half the margin to either side, at least on some ADC devices, so their
+# bound crosses it by chance. Like the paint timings they fail the check only on a confirmed regression. MMKV work stays
+# bounded by its instruction count. README: "Which metrics must rule out a regression".
+REGRESSION_ONLY = (
+    "mountElapsedMs", "updateElapsedMs", "imageCacheRebindElapsedMs", "imagesElapsedMs",
+    *(case + "Cycles" for case in CPU_CASES), IMAGE_CPU,
+)
+BOUNDED = tuple(name for name in PRIMARY if name not in REGRESSION_ONLY)
 FRAME_SUFFIXES = ("TotalFrames", "JankyFrames", "DroppedReports", "TotalFrameTimeMs", "DeadlineOverrunMs")
 DIAGNOSTICS = [case + "ThreadCpuMs" for case in ("mmkv", *SCENARIOS)]
-DIAGNOSTICS += ["scrollCycles", "scrollInstructions"]
-DIAGNOSTICS += [case + suffix for case in ("textInput", "scroll") for suffix in FRAME_SUFFIXES]
+DIAGNOSTICS += ["scrollCycles", "scrollInstructions", "androidViewLayoutElapsedMs", "androidViewLayoutThreadCpuMs"]
+DIAGNOSTICS += ["listEquivalentUpdateElapsedMs", "listEquivalentUpdateThreadCpuMs"]
+DIAGNOSTICS += ["selfSizingInputElapsedMs", "selfSizingInputThreadCpuMs"]
+DIAGNOSTICS += ["boxShadowMount" + suffix for suffix in ("ElapsedMs", "ThreadCpuMs", "Cycles", "Instructions")]
+DIAGNOSTICS += ["scrollViewTextMountElapsedMs", "scrollViewTextMountThreadCpuMs"]
+DIAGNOSTICS += ["scrollViewContentUpdateElapsedMs", "scrollViewContentUpdateThreadCpuMs"]
+DIAGNOSTICS += ["memoizedRerenderElapsedMs", "memoizedRerenderThreadCpuMs"]
+DIAGNOSTICS += ["imagesCycles", "imagesInstructions"]
+DIAGNOSTICS += [case + suffix for case in ("textInput", "selfSizingInput", "scroll", "images") for suffix in FRAME_SUFFIXES]
+# Memory after the first workload, then with every decoded photo of the image scenario still loaded.
+PHOTO_MEMORY = ("PssBytes", "NativeHeapBytes", "GraphicsBytes", "HardwareBitmaps")
+DIAGNOSTICS += ["processPssBytes", *("images" + suffix for suffix in PHOTO_MEMORY)]
+# The same photos with `androidEnableHardwareBitmap`. This trades memory against a CPU cost that depends on the
+# device, so the readings describe the trade and do not decide the comparison.
+DIAGNOSTICS += ["hardwareImages" + suffix for suffix in ("ElapsedMs", "ProcessCpuMs", "ThreadCpuMs", "Cycles", "Instructions")]
+DIAGNOSTICS += ["hardwareImages" + suffix for suffix in (*FRAME_SUFFIXES, *PHOTO_MEMORY)]
 
 
 def scroll_coverage(pairs):
@@ -67,6 +94,7 @@ def descriptive_metrics(pairs):
 def analyze(folder):
     metadata = (folder / "session.json").read_text()
     session = json.loads(metadata)
+    primary = (*PRIMARY, *PAINT) if session.get("paintBenchmarks") else PRIMARY
     count = session["pairs"]
     if type(count) is not int or session.get("adaptive") is not False:
         raise ValueError("expected a fixed pair count for the feature suite")
@@ -88,10 +116,15 @@ def analyze(folder):
             unavailable[name] = f"complete PMU coverage on {complete}/{2 * count} launches"
     if coverage["completeLaunches"] != 2 * count:
         unavailable[JANK] = "incomplete scroll frame coverage"
+    if session.get("paintBenchmarks"):
+        for name in PAINT:
+            complete = sum(name in metrics for metrics in launches)
+            if complete != 2 * count:
+                unavailable[name] = f"paint measurements on {complete}/{2 * count} launches"
 
     # Optional diagnostics and unavailable counters can differ between launches.
     # Keep all original pairs for every endpoint with complete evidence.
-    measured = [name for name in PRIMARY if name not in unavailable]
+    measured = [name for name in primary if name not in unavailable]
     primary_pairs = {}
     for number, pair in pairs.items():
         primary_pairs[number] = {}
@@ -103,14 +136,14 @@ def analyze(folder):
         raise ValueError("first measured pair differs from the registered order")
 
     metrics = {}
-    for name in PRIMARY:
+    for name in primary:
         if name in unavailable:
             outcome = {
                 "classification": "inconclusive", "changePct": None, "lowerPct": None, "upperPct": None,
                 "radiusPp": None, "reason": unavailable[name],
             }
         else:
-            outcome = metric_interval(samples, name, len(PRIMARY), MARGIN, absolute_pp=name == JANK)
+            outcome = metric_interval(samples, name, len(primary), MARGIN, absolute_pp=name == JANK)
         outcome["unit"] = "pp" if name == JANK else "%"
         metrics[name] = outcome
     diagnostics = descriptive_metrics(pairs)
@@ -119,29 +152,40 @@ def analyze(folder):
         "margin": MARGIN, "metrics": metrics, "scrollFrameCoverage": coverage,
         "counterLaunches": counter_coverage, "completeCoverage": not unavailable, "diagnostics": diagnostics,
     }
+    result["unresolved"] = unresolved(metrics)
     result["verdict"] = verdict(result)
     return result
 
 
+def unresolved(metrics):
+    # The bounded metrics whose interval still allows a regression above the margin.
+    names = []
+    for name in BOUNDED:
+        upper = metrics[name]["upperPct"]
+        if upper is None or compare_margin(upper, MARGIN) > 0:
+            names.append(name)
+    return names
+
+
 def verdict(result):
-    outcomes = result["metrics"].values()
-    if any(metric["classification"] == "regression" for metric in outcomes):
+    metrics = result["metrics"]
+    if any(metric["classification"] == "regression" for metric in metrics.values()):
         return "regression"
     if not result["completeCoverage"]:
         return "incomplete coverage"
-    for metric in outcomes:
-        upper = metric["upperPct"]
-        if upper is None or compare_margin(upper, MARGIN) > 0:
-            return "needs review"
+    if result["unresolved"]:
+        return "needs review"
     return "within regression limits"
 
 
 def markdown(result):
-    lines = [
-        "## Paired Android feature benchmarks", "", f"**Result:** {result['verdict']}.", "",
+    lines = ["## Paired Android feature benchmarks", "", f"**Result:** {result['verdict']}.", ""]
+    if result["verdict"] == "needs review":
+        lines.extend(["Still allows a regression above the limit: " + ", ".join(result["unresolved"]) + ".", ""])
+    lines.extend([
         "| Primary metric | Candidate change | Simultaneous 95% interval | Decision |",
         "|---|---:|---:|---|",
-    ]
+    ])
     for name, metric in result["metrics"].items():
         unit = metric["unit"]
         estimate = metric["changePct"]
@@ -153,12 +197,17 @@ def markdown(result):
         if "reason" in metric:
             decision += " (" + metric["reason"] + ")"
         lines.append(f"| {name} | {change} | {interval} | {decision} |")
+    lines.extend([
+        "", "Every primary metric fails the check on a confirmed regression or missing readings. "
+        "These also require an upper bound within the regression margin: " + ", ".join(BOUNDED) + ". "
+        "The intervals of the others are too wide at this endpoint to give one.",
+    ])
     coverage = result["scrollFrameCoverage"]
     launches = 2 * result["pairs"]
     lines.extend([
         "", f"At the fixed endpoint of {result['pairs']} pairs, each of {result['blocks']} AB/BA blocks "
         "contributes a mean log ratio for durations and hardware counters and a mean candidate-minus-baseline difference for scroll jank. "
-        "Median rank intervals share the 5% error budget across 13 primary outcomes on this device, "
+        f"Median rank intervals share the 5% error budget across {len(result['metrics'])} primary outcomes on this device, "
         "assuming independent blocks with a common median effect. Regression requires the entire interval "
         "to exceed +5% time or CPU work, or +5 percentage points of janky frames.",
         "", "Scroll jank is the percentage of reported frames in the scroll interaction that exceeded their Android frame deadline.",

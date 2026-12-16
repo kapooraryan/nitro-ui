@@ -3,9 +3,10 @@ import { driveInteraction } from './drive'
 
 const argsSchema = z.tuple([
   z.string(), z.enum(['com.margelo.nitroui.example.baseline', 'com.margelo.nitroui.example.candidate']),
-  z.string(), z.coerce.number().int().positive().optional(), z.enum(['timing', 'counters', 'suite']).optional(),
+  z.string(), z.coerce.number().int().positive().optional(), z.enum(['timing', 'counters', 'suite', 'paint']).optional(),
 ])
 const [serial, applicationId, output, readPasses = 128, mode = 'timing'] = argsSchema.parse(process.argv.slice(2))
+const measurePaint = mode === 'suite' || mode === 'paint'
 const nonce = crypto.randomUUID()
 const base = z.object({ nonce: z.literal(nonce) })
 const beforeSchema = base.extend({ requestedAt: z.number() })
@@ -41,10 +42,19 @@ const completedSchema = base.extend({
   staticFrameworkId: z.string().regex(/^[a-f0-9]{64}$/),
   readPasses: z.literal(readPasses),
 })
+const sampleSchema = z.looseObject({
+  type: z.string(),
+  timestamp: z.number(),
+  metrics: z.record(z.string(), z.number()),
+  dimensions: z.record(z.string(), z.string()).optional(),
+})
 const sessionSchema = z.looseObject({
   sessionId: z.string().uuid(),
-  samples: z.array(z.looseObject({ type: z.string(), timestamp: z.number(), metrics: z.record(z.string(), z.number()) })),
+  samples: z.array(sampleSchema),
 })
+const paintRequest = base.extend({ colorScheme: z.enum(['light', 'dark']) })
+const imageCacheRequest = base.extend({ color: z.enum(['red', 'blue']), count: z.number().int().positive() })
+const scrollContentRequest = base.extend({ height: z.number().int().positive() })
 
 async function adb(...command: string[]) {
   const proc = Bun.spawn(['adb', '-s', serial, ...command], { stdout: 'pipe', stderr: 'inherit' })
@@ -58,25 +68,89 @@ async function adb(...command: string[]) {
   return contents.trim()
 }
 
-async function snapshotAtOrAfter(timestamp: number) {
+async function readSnapshot(paintCount = 0) {
   const receiver = `${applicationId}/com.margelo.nitroui.example.BenchmarkSnapshot`
+  const response = await adb('shell', 'am', 'broadcast', '--receiver-foreground', '-n', receiver, '--ei', 'paint-count', String(paintCount))
+  const result = /^Broadcast completed: result=0(?:, data="([A-Za-z0-9+/=]+)")?$/m.exec(response)
+  if (result === null) throw new Error(`Android rejected the SDK snapshot request: ${response.slice(0, 300)}`)
+  const encoded = result[1]
+  if (encoded === undefined) return undefined
+  const bytes = Buffer.from(encoded, 'base64')
+  const content = bytes.toString('utf8')
+  const json: unknown = JSON.parse(content)
+  return sessionSchema.parse(json)
+}
+
+/** Asks the app until its native views are in the state the extras describe. */
+async function awaitNativeState(extras: string[], failure: string) {
+  const receiver = `${applicationId}/com.margelo.nitroui.example.BenchmarkSnapshot`
+  const deadline = performance.now() + 8_000
+  while (performance.now() < deadline) {
+    const response = await adb('shell', 'am', 'broadcast', '--receiver-foreground', '-n', receiver, ...extras)
+    if (/^Broadcast completed: result=0, data="ready"$/m.test(response)) return
+    await Bun.sleep(16)
+  }
+  throw new Error(failure)
+}
+
+async function verifyImageCache(color: string, count: number) {
+  await awaitNativeState(
+    ['--es', 'image-cache-color', color, '--ei', 'image-cache-count', String(count)],
+    `Expected ${count} visible native images showing the cached ${color} pixels`,
+  )
+}
+
+async function verifyScrollContent(height: number) {
+  await awaitNativeState(
+    ['--ei', 'scroll-content-height', String(height)],
+    `Expected the native scroll view to scroll over content ${height} points tall`,
+  )
+}
+
+async function snapshotAtOrAfter(timestamp: number) {
   const deadline = performance.now() + 15_000
   while (performance.now() < deadline) {
-    const response = await adb('shell', 'am', 'broadcast', '--receiver-foreground', '-n', receiver)
-    const result = /^Broadcast completed: result=0(?:, data="([A-Za-z0-9+/=]+)")?$/m.exec(response)
-    if (result === null) throw new Error(`Android rejected the SDK snapshot request: ${response.slice(0, 300)}`)
-    const encoded = result[1]
-    if (encoded !== undefined) {
-      const bytes = Buffer.from(encoded, 'base64')
-      const content = bytes.toString('utf8')
-      const json: unknown = JSON.parse(content)
-      const sdk = sessionSchema.parse(json)
+    const sdk = await readSnapshot()
+    if (sdk !== undefined) {
       const cpu = sdk.samples.findLast((s) => s.type === 'cpu' && s.timestamp >= timestamp)
       if (cpu !== undefined) return { sdk: sdk, cpu: cpu }
     }
     await Bun.sleep(100)
   }
   throw new Error('The SDK did not produce the requested CPU sample')
+}
+
+function findPaint(samples: z.infer<typeof sampleSchema>[], name: string) {
+  const entries = samples.filter((entry) => entry.type === 'performance' && entry.dimensions?.entryName === name)
+  if (entries.length > 1) throw new Error(`The SDK returned more than one ${name} measurement`)
+  return entries[0]
+}
+
+async function paintSnapshot(firstName: string, readyName: string, colorScheme: string, paintCount: number) {
+  const deadline = performance.now() + 8_000
+  while (performance.now() < deadline) {
+    const sdk = await readSnapshot(paintCount)
+    if (sdk !== undefined) {
+      const first = findPaint(sdk.samples, firstName)
+      const ready = findPaint(sdk.samples, readyName)
+      if (first !== undefined && ready !== undefined) {
+        const firstScheme = first.dimensions?.colorScheme
+        if (firstName === 'app.fcp' && first.dimensions?.appStartType !== 'cold') {
+          throw new Error('The SDK did not classify the paint sample as a cold start')
+        }
+        if ((firstName === 'theme.firstDraw' && firstScheme !== colorScheme) || ready.dimensions?.colorScheme !== colorScheme) {
+          throw new Error(`Expected native paint in ${colorScheme} mode`)
+        }
+        const duration = z.number().positive()
+        const firstMs = duration.parse(first.metrics.performanceDurationMs)
+        const readyMs = duration.parse(ready.metrics.performanceDurationMs)
+        if (firstName === 'theme.firstDraw' && readyMs < firstMs) throw new Error('The theme settled before its first draw')
+        return { firstMs: firstMs, readyMs: readyMs, sdk: sdk, colorScheme: colorScheme }
+      }
+    }
+    await Bun.sleep(100)
+  }
+  throw new Error(`The SDK did not produce ${firstName} and ${readyName} in ${colorScheme} mode`)
 }
 
 type Snapshot = Awaited<ReturnType<typeof snapshotAtOrAfter>>
@@ -121,11 +195,16 @@ function measure(before: Snapshot, after: Snapshot, timings: z.infer<typeof timi
   }
 }
 
-const scenarioNames = ['mount', 'update', 'text-input', 'scroll'] as const
+const measuredScenarioNames = [
+  'mount', 'update', 'android-view-layout', 'image-cache-rebind', 'list-equivalent-update', 'box-shadow-mount', 'scroll-view-text-mount',
+  'scroll-view-content-update', 'memoized-rerender',
+] as const
+const photoActions = ['images', 'hardware-images'] as const
+const scenarioNames = [...measuredScenarioNames, 'text-input', 'self-sizing-input', 'scroll', ...photoActions] as const
 type ScenarioName = typeof scenarioNames[number]
 type SdkWindow = z.infer<typeof recordedWindow>
 type NativeInteraction = Awaited<ReturnType<typeof driveInteraction>>
-type ScenarioReading = { window: SdkWindow, frames?: NativeInteraction['frames'] }
+type ScenarioReading = { window: SdkWindow, frames?: NativeInteraction['frames'], readings?: NativeInteraction['readings'] }
 const scenarios: Partial<Record<ScenarioName, ScenarioReading>> = {}
 let nextScenario = 0
 
@@ -141,7 +220,18 @@ function suiteMetrics() {
   for (const name of scenarioNames) {
     const sample = scenarios[name]
     if (sample === undefined) throw new Error(`Missing benchmark scenario: ${name}`)
-    const key = name === 'text-input' ? 'textInput' : name
+    let key: string
+    if (name === 'text-input') key = 'textInput'
+    else if (name === 'self-sizing-input') key = 'selfSizingInput'
+    else if (name === 'android-view-layout') key = 'androidViewLayout'
+    else if (name === 'image-cache-rebind') key = 'imageCacheRebind'
+    else if (name === 'list-equivalent-update') key = 'listEquivalentUpdate'
+    else if (name === 'box-shadow-mount') key = 'boxShadowMount'
+    else if (name === 'scroll-view-text-mount') key = 'scrollViewTextMount'
+    else if (name === 'scroll-view-content-update') key = 'scrollViewContentUpdate'
+    else if (name === 'memoized-rerender') key = 'memoizedRerender'
+    else if (name === 'hardware-images') key = 'hardwareImages'
+    else key = name
     const window = sample.window
     if (window.enabledNs !== window.runningNs) throw new Error(`Incomplete hardware counter coverage for ${name}`)
     metrics[key + 'ElapsedMs'] = window.elapsedMs
@@ -157,12 +247,17 @@ function suiteMetrics() {
       metrics[key + 'DeadlineOverrunMs'] = frames.deadlineOverrunMs
       metrics[key + 'JankPct'] = 100 * frames.jankyFrames / frames.totalFrames
     }
+    for (const [reading, value] of Object.entries(sample.readings ?? {})) {
+      metrics[key + reading.charAt(0).toUpperCase() + reading.slice(1)] = value
+    }
   }
   return metrics
 }
 
 let before: Snapshot | undefined
 let readings: ReturnType<typeof measure> | undefined
+let startupPaint: Awaited<ReturnType<typeof paintSnapshot>> | undefined
+let themePaint: Awaited<ReturnType<typeof paintSnapshot>> | undefined
 const completion = Promise.withResolvers<z.infer<typeof completedSchema> | Error>()
 const receiver = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 60, maxRequestBodySize: 8 * 1024 * 1024,
@@ -174,6 +269,20 @@ const receiver = Bun.serve({
     try {
       const json: unknown = await request.json()
       switch (url.pathname) {
+        case '/startup-paint': {
+          if (!measurePaint || startupPaint !== undefined) throw new Error('Unexpected startup paint request')
+          const { colorScheme } = paintRequest.parse(json)
+          startupPaint = await paintSnapshot('app.fcp', 'app.lcp', colorScheme, 1)
+          break
+        }
+        case '/theme-paint': {
+          if (startupPaint === undefined || themePaint !== undefined) throw new Error('Unexpected theme paint request')
+          const { colorScheme } = paintRequest.parse(json)
+          if (colorScheme === startupPaint.colorScheme) throw new Error('The benchmark did not request a different color scheme')
+          themePaint = await paintSnapshot('theme.firstDraw', 'theme.ready', colorScheme, 2)
+          if (themePaint.sdk.sessionId !== startupPaint.sdk.sessionId) throw new Error('The theme switch restarted the benchmark process')
+          break
+        }
         case '/before': {
           const start = beforeSchema.parse(json)
           before = await snapshotAtOrAfter(start.requestedAt)
@@ -187,18 +296,42 @@ const receiver = Bun.serve({
           break
         }
         case '/scenario': {
-          const record = base.extend({ name: z.enum(['mount', 'update']), window: recordedWindow }).parse(json)
+          const record = base.extend({ name: z.enum(measuredScenarioNames), window: recordedWindow }).parse(json)
           beginScenario(record.name)
           if (record.name !== record.window.name) throw new Error('The benchmark window name differs from the scenario')
           scenarios[record.name] = { window: record.window }
           break
         }
+        case '/verify-image-cache': {
+          const request = imageCacheRequest.parse(json)
+          if (mode !== 'suite' || scenarioNames[nextScenario] !== 'image-cache-rebind') {
+            throw new Error('Unexpected image cache verification request')
+          }
+          await verifyImageCache(request.color, request.count)
+          break
+        }
+        case '/verify-scroll-content': {
+          const request = scrollContentRequest.parse(json)
+          if (mode !== 'suite' || scenarioNames[nextScenario] !== 'scroll-view-content-update') {
+            throw new Error('Unexpected scroll content verification request')
+          }
+          await verifyScrollContent(request.height)
+          break
+        }
         case '/drive': {
-          const request = base.extend({ action: z.enum(['text-input', 'scroll']) }).parse(json)
+          const request = base.extend({ action: z.enum(['text-input', 'self-sizing-input', 'scroll', ...photoActions]) }).parse(json)
           beginScenario(request.action)
           const record = await driveInteraction(adb, applicationId, request.action)
           const window = recordedWindow.parse(record.window)
-          scenarios[request.action] = { window: window, frames: record.frames }
+          scenarios[request.action] = { window: window, frames: record.frames, readings: record.readings }
+          break
+        }
+        case '/verify-photos': {
+          const request = base.extend({ action: z.enum(photoActions), hardwareBitmaps: z.number().int().nonnegative() }).parse(json)
+          const shown = scenarios[request.action]?.readings?.hardwareBitmaps
+          if (shown !== request.hardwareBitmaps) {
+            throw new Error(`Expected ${request.hardwareBitmaps} photos in graphics memory for ${request.action}, the image views show ${shown}`)
+          }
           break
         }
         case '/complete': {
@@ -226,23 +359,41 @@ const devicePort = 'tcp:9875'
 const deadline = setTimeout(() => completion.resolve(new Error('Release benchmark timed out')), 120_000)
 try {
   await adb('reverse', devicePort, `tcp:${receiver.port}`)
-  const component = `${applicationId}/com.margelo.nitroui.example.MainActivity`
+  const activity = measurePaint ? 'BenchmarkPaintActivity' : 'MainActivity'
+  const component = `${applicationId}/com.margelo.nitroui.example.${activity}`
   await adb('shell', 'am', 'start', '-W', '-S', '-n', component)
   const report = await completion.promise
   if (report instanceof Error) throw report
-  const expectedTests = mode === 'suite' ? 5 : 1
+  let expectedTests = 1
+  if (mode === 'suite') expectedTests = scenarioNames.length + 1
+  if (mode === 'paint') expectedTests = 0
   if (report.tests.length !== expectedTests || report.tests.some((test) => test.status !== 'passed') || report.fileErrors.length !== 0) {
     throw new Error(`Harness failed: ${JSON.stringify(report)}`)
   }
-  if (readings === undefined) throw new Error('The release benchmark finished without SDK readings')
+  if (mode !== 'paint' && readings === undefined) throw new Error('The release benchmark finished without SDK readings')
   const extended = mode === 'suite' ? suiteMetrics() : {}
-  const metrics = { ...readings.metrics, ...extended }
-  if (mode === 'suite' && 'counters' in readings) {
+  const metrics = { ...readings?.metrics, ...extended }
+  if (startupPaint !== undefined && themePaint !== undefined) {
+    Object.assign(metrics, {
+      startupFcpMs: startupPaint.firstMs,
+      startupLcpMs: startupPaint.readyMs,
+      themeFirstDrawMs: themePaint.firstMs,
+      themeReadyMs: themePaint.readyMs,
+    })
+  } else if (measurePaint) {
+    throw new Error('The benchmark finished without both paint readings')
+  }
+  if (mode === 'suite' && readings !== undefined && 'counters' in readings) {
     for (const sample of Object.values(readings.counters)) {
       if (sample.runningNs !== sample.enabledNs) throw new Error(`Incomplete hardware counter coverage for ${sample.name}`)
     }
   }
-  const serialized = JSON.stringify({ ...report, ...readings, metrics: metrics, scenarios: mode === 'suite' ? scenarios : undefined })
+  const serialized = JSON.stringify({
+    ...report, ...readings, metrics: metrics, scenarios: mode === 'suite' ? scenarios : undefined,
+    startupColorScheme: startupPaint?.colorScheme,
+    themeColorScheme: themePaint?.colorScheme,
+    paintSdk: mode === 'paint' ? themePaint?.sdk : undefined,
+  })
   await Bun.write(output, serialized)
 } finally {
   clearTimeout(deadline)
